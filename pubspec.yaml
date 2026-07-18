@@ -1,0 +1,40 @@
+name: panorama360_capture
+description: Guided, motion-aware 360-degree panorama capture for Flutter.
+publish_to: "none"
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.10.0 <4.0.0"
+  flutter: ">=3.38.1"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  camera: ^0.12.0+2
+  opencv_dart: ^2.2.1+4
+  path_provider: ^2.1.5
+  permission_handler: ^12.0.3
+  sensors_plus: ^7.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+
+# OpenCV 4.13 is built from source by dartcv4. The stitching module is opt-in
+# and pulls calibrated feature matching, bundle adjustment, exposure/seam, and
+# image-codec dependencies into the mobile native asset.
+hooks:
+  user_defines:
+    dartcv4:
+      include_modules:
+        - calib3d
+        - features2d
+        - flann
+        - imgcodecs
+        - imgproc
+        - photo
+        - stitching
