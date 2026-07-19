@@ -101,7 +101,6 @@ class PanoramaStitcher {
 
   static _NativeStitchedImage _stitchNative(List<String> paths) {
     final images = <cv.Mat>[];
-    cv.Stitcher? stitcher;
     try {
       for (final path in paths) {
         final decoded = cv.imread(path, flags: cv.IMREAD_COLOR);
@@ -130,65 +129,104 @@ class PanoramaStitcher {
         }
       }
 
-      // A second conservative profile is a recovery path for low-texture or
-      // mildly blurred mobile frames. It never returns a partial result.
-      for (final profile in const [(0.75, 1.0), (0.45, 0.65)]) {
-        stitcher?.dispose();
-        stitcher = cv.Stitcher.create(mode: cv.StitcherMode.PANORAMA)
-          ..registrationResol = profile.$1
-          ..seamEstimationResol = 0.1
-          ..compositingResol = -1
-          ..panoConfidenceThresh = profile.$2
-          ..waveCorrection = true
-          ..waveCorrectKind = cv.WaveCorrectKind.HORIZONTAL.index
-          ..interpolationFlags = cv.INTER_LINEAR;
-
-        final imageVector = images.cvd;
-        late final cv.StitcherStatus estimated;
-        try {
-          estimated = stitcher.estimateTransform(imageVector);
-        } finally {
-          imageVector.dispose();
-        }
-        if (estimated != cv.StitcherStatus.OK) continue;
-        final component = stitcher.component;
-        final allFramesRegistered = component.length == images.length;
-        component.dispose();
-        if (!allFramesRegistered) continue;
-        final (status, panorama) = stitcher.composePanorama();
-        if (status != cv.StitcherStatus.OK || panorama.isEmpty) {
-          panorama.dispose();
-          continue;
-        }
-        final output = _cropEmptyBorders(panorama);
-        final jpegParams = cv.VecI32.fromList([cv.IMWRITE_JPEG_QUALITY, 96]);
-        final (encoded, bytes) = cv.imencode(
-          '.jpg',
-          output,
-          params: jpegParams,
+      // Start with the accurate, high-confidence profiles. The final profile
+      // is intentionally more forgiving of mild blur and exposure changes.
+      const profiles = <(double, double)>[
+        (0.75, 1.0),
+        (0.45, 0.65),
+        (0.30, 0.30),
+      ];
+      for (final profile in profiles) {
+        final result = _tryProfile(
+          images,
+          profile,
+          minimumRegistered: images.length,
         );
-        jpegParams.dispose();
-        final width = output.cols;
-        final height = output.rows;
-        output.dispose();
-        if (!identical(output, panorama)) panorama.dispose();
-        if (encoded && bytes.isNotEmpty) {
-          return _NativeStitchedImage(bytes, width, height);
+        if (result != null) return result;
+      }
+
+      // One accidental frame should not throw away an otherwise useful
+      // rotation. Retry by excluding each candidate once. This is bounded so
+      // a large capture remains responsive and still requires a strong
+      // connected panorama component, never a partial or invented result.
+      if (images.length > 6) {
+        const recoveryProfiles = <(double, double)>[(0.45, 0.40), (0.25, 0.20)];
+        for (var excluded = 0; excluded < images.length; excluded++) {
+          final candidate = <cv.Mat>[];
+          for (var index = 0; index < images.length; index++) {
+            if (index != excluded) candidate.add(images[index]);
+          }
+          for (final profile in recoveryProfiles) {
+            final result = _tryProfile(
+              candidate,
+              profile,
+              minimumRegistered: candidate.length,
+            );
+            if (result != null) return result;
+          }
         }
       }
       throw const StitchingException(
         'Alignment could not be solved',
-        'OpenCV could not find a stable camera solution. Keep the phone level, rotate around one point, and use more overlap.',
+        'OpenCV could not find a connected camera solution. Try another overlapping frame, undo the last blurry frame, keep the lens in one position, and rotate farther around the starting direction.',
       );
     } on StitchingException {
       rethrow;
     } catch (error) {
       throw StitchingException('Native stitching failed', error.toString());
     } finally {
-      stitcher?.dispose();
       for (final image in images) {
         image.dispose();
       }
+    }
+  }
+
+  static _NativeStitchedImage? _tryProfile(
+    List<cv.Mat> images,
+    (double, double) profile, {
+    required int minimumRegistered,
+  }) {
+    if (images.length < 3) return null;
+    final stitcher = cv.Stitcher.create(mode: cv.StitcherMode.PANORAMA)
+      ..registrationResol = profile.$1
+      ..seamEstimationResol = 0.1
+      ..compositingResol = -1
+      ..panoConfidenceThresh = profile.$2
+      ..waveCorrection = true
+      ..waveCorrectKind = cv.WaveCorrectKind.HORIZONTAL.index
+      ..interpolationFlags = cv.INTER_LINEAR;
+    try {
+      final imageVector = images.cvd;
+      late final cv.StitcherStatus estimated;
+      try {
+        estimated = stitcher.estimateTransform(imageVector);
+      } finally {
+        imageVector.dispose();
+      }
+      if (estimated != cv.StitcherStatus.OK) return null;
+      final component = stitcher.component;
+      final registered = component.length;
+      component.dispose();
+      if (registered < minimumRegistered) return null;
+      final (status, panorama) = stitcher.composePanorama();
+      if (status != cv.StitcherStatus.OK || panorama.isEmpty) {
+        panorama.dispose();
+        return null;
+      }
+      final output = _cropEmptyBorders(panorama);
+      final jpegParams = cv.VecI32.fromList([cv.IMWRITE_JPEG_QUALITY, 96]);
+      final (encoded, bytes) = cv.imencode('.jpg', output, params: jpegParams);
+      jpegParams.dispose();
+      final width = output.cols;
+      final height = output.rows;
+      output.dispose();
+      if (!identical(output, panorama)) panorama.dispose();
+      if (!encoded || bytes.isEmpty) return null;
+      return _NativeStitchedImage(bytes, width, height);
+    } catch (_) {
+      return null;
+    } finally {
+      stitcher.dispose();
     }
   }
 

@@ -3,13 +3,24 @@ import 'dart:math' as math;
 import 'capture_frame.dart';
 
 class CaptureSession {
-  CaptureSession({required this.targetFrames});
+  CaptureSession({this.targetFrames, this.minimumFrames = 6});
 
-  final int targetFrames;
+  /// Kept as an optional compatibility field for older saved/test sessions.
+  /// New captures deliberately do not choose a fixed frame target.
+  final int? targetFrames;
+  final int minimumFrames;
   final List<CaptureFrame> frames = <CaptureFrame>[];
 
   bool get hasStarted => frames.isNotEmpty;
-  bool get canAttemptStitch => frames.length >= 6;
+  bool get canAttemptStitch => frames.length >= minimumFrames;
+
+  /// A practical safety limit rather than a capture plan. More frames than
+  /// this usually add memory pressure without improving a phone panorama.
+  bool get canAddFrame => frames.length < 60;
+
+  bool get turnLikelyComplete => rotationDegrees >= 300;
+
+  bool get closingOverlapLikely => rotationDegrees >= 330;
 
   double get rotationDegrees {
     if (frames.length < 2) return 0;
@@ -48,15 +59,30 @@ class CaptureSession {
     return total / (frames.length - 1);
   }
 
+  double get lastRotationGap {
+    if (frames.length < 2) return 0;
+    return (frames.last.rotationDegrees -
+            frames[frames.length - 2].rotationDegrees)
+        .abs();
+  }
+
   String get coverageMessage {
     if (frames.isEmpty) return 'Start at your reference direction.';
-    if (frames.length < 6) return 'Capture at least 6 overlapping frames.';
+    if (frames.length < minimumFrames) {
+      return 'Capture ${minimumFrames - frames.length} more overlapping frame(s) to enable stitching.';
+    }
+    if (rotationDegrees < 240) {
+      return 'Keep rotating; the app is looking for your starting direction.';
+    }
     if (rotationDegrees < 300) {
-      return 'Rotate farther before finishing the full circle.';
+      return 'Almost there — continue until the view returns to the start.';
     }
-    if (maximumVerticalStepError > 6) {
-      return 'Large vertical drift detected between frames.';
+    if (averageRotationGap > 65) {
+      return 'Coverage is ready, but one gap is wide; an extra overlap frame may help.';
     }
-    return 'Coverage looks ready for native alignment.';
+    if (closingOverlapLikely) {
+      return 'Starting direction detected — finish when the last view overlaps the first.';
+    }
+    return 'Coverage looks ready; native alignment will correct small capture errors.';
   }
 }

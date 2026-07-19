@@ -26,7 +26,6 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
   final PanoramaStitcher _stitcher = PanoramaStitcher();
   CameraController? _camera;
   CaptureSession? _session;
-  int _targetFrames = 12;
   bool _loading = true;
   bool _permissionDenied = false;
   bool _permanentlyDenied = false;
@@ -120,7 +119,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     await camera.lockCaptureOrientation(DeviceOrientation.portraitUp);
     await _motionGuide.start();
     setState(() {
-      _session = CaptureSession(targetFrames: _targetFrames);
+      _session = CaptureSession();
       _capturing = true;
       _error = null;
     });
@@ -136,22 +135,6 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
         _processing ||
         _isTakingPhoto) {
       return;
-    }
-    final snapshot = _motionGuide.value;
-    if (session.frames.isNotEmpty && snapshot.sensorAvailable) {
-      if (!snapshot.levelEnough) {
-        _showMessage('Re-level the phone before capturing this frame.');
-        return;
-      }
-      final step = 360 / session.targetFrames;
-      final target = (session.frames.length * step).clamp(0, 360);
-      final tolerance = (step * 0.35).clamp(6, 14);
-      if (snapshot.rotationDegrees < target - tolerance) {
-        _showMessage(
-          'Rotate farther toward ${target.toStringAsFixed(0)}° before capturing.',
-        );
-        return;
-      }
     }
     _isTakingPhoto = true;
     try {
@@ -177,6 +160,18 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
         ),
       );
       if (mounted) setState(() {});
+      if (mounted) {
+        final captured = session.frames.last;
+        if (captured.tiltDegrees > 7) {
+          _showMessage(
+            'Frame saved. The phone was tilted ${captured.tiltDegrees.toStringAsFixed(0)}°; the stitcher will try to correct it.',
+          );
+        } else if (session.lastRotationGap > 70) {
+          _showMessage(
+            'Frame saved. The last gap was wide; capture another overlapping view if needed.',
+          );
+        }
+      }
     } catch (error) {
       if (mounted) _showMessage('Could not capture this frame: $error');
     } finally {
@@ -189,6 +184,10 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
   Future<void> _finishSession() async {
     final session = _session;
     if (session == null || !session.canAttemptStitch || _processing) return;
+    if (_motionGuide.value.sensorAvailable && !session.turnLikelyComplete) {
+      final proceed = await _confirmEarlyFinish(session);
+      if (!proceed || !mounted) return;
+    }
     setState(() => _processing = true);
     try {
       await _motionGuide.stop();
@@ -204,6 +203,29 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     } finally {
       if (mounted) setState(() => _processing = false);
     }
+  }
+
+  Future<bool> _confirmEarlyFinish(CaptureSession session) async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('The full turn is not detected yet'),
+        content: Text(
+          'The phone has rotated about ${session.rotationDegrees.toStringAsFixed(0)}°. You can keep capturing until the view returns to the start, or try stitching now. OpenCV will reject an unusable result instead of showing a broken panorama.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Keep capturing'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Try stitching'),
+          ),
+        ],
+      ),
+    );
+    return result ?? false;
   }
 
   Future<void> _resetSession() async {
@@ -229,6 +251,18 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
       _capturing = false;
       _error = null;
     });
+  }
+
+  Future<void> _removeLastFrame() async {
+    final session = _session;
+    if (session == null || session.frames.isEmpty || _processing) return;
+    final frame = session.frames.removeLast();
+    try {
+      await File(frame.path).delete();
+    } catch (_) {
+      // The frame is removed from the session even if temporary cleanup fails.
+    }
+    if (mounted) setState(() {});
   }
 
   void _showMessage(String message) {
@@ -291,12 +325,16 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     final session = _session;
     final frameCount = session?.frames.length ?? 0;
     final rotation = motion.rotationDegrees;
-    final step = 360 / _targetFrames;
-    final requiredEndRotation = 360 - step - 18;
-    final readyToFinish =
-        session != null &&
-        session.frames.length >= session.targetFrames &&
-        (!motion.sensorAvailable || rotation >= requiredEndRotation);
+    final readyToFinish = session != null && session.canAttemptStitch;
+    if (_capturing) {
+      return _buildActiveCaptureBody(
+        camera,
+        motion,
+        frameCount,
+        rotation,
+        readyToFinish,
+      );
+    }
     return SafeArea(
       child: LayoutBuilder(
         builder: (context, constraints) => SingleChildScrollView(
@@ -322,6 +360,51 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildActiveCaptureBody(
+    CameraController camera,
+    MotionSnapshot motion,
+    int frameCount,
+    double rotation,
+    bool readyToFinish,
+  ) {
+    final session = _session;
+    return SafeArea(
+      child: Column(
+        children: [
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+              child: _buildCameraCard(
+                camera,
+                motion,
+                frameCount,
+                rotation,
+                expanded: true,
+              ),
+            ),
+          ),
+          Material(
+            color: Theme.of(context).scaffoldBackgroundColor,
+            elevation: 8,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _buildFrameStrip(session, compact: true),
+                  const SizedBox(height: 6),
+                  _buildCompactQualityLine(session, motion),
+                  const SizedBox(height: 7),
+                  _buildCaptureControls(readyToFinish, motion, frameCount),
+                ],
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -370,67 +453,99 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     CameraController camera,
     MotionSnapshot motion,
     int count,
-    double rotation,
-  ) {
-    final nextTarget = (count * 360 / _targetFrames).clamp(0, 360).toDouble();
-    return Card(
-      clipBehavior: Clip.antiAlias,
-      child: AspectRatio(
-        aspectRatio: 0.75,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            CameraPreview(camera),
-            HorizonOverlay(
-              tiltDegrees: motion.tiltDegrees,
-              horizonDegrees: motion.horizonDegrees,
-              active: _capturing,
-            ),
-            Positioned(
-              top: 14,
-              left: 14,
-              right: 14,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  _GlassPill(
-                    icon: motion.levelEnough
-                        ? Icons.check_circle_rounded
-                        : Icons.warning_amber_rounded,
-                    text: motion.sensorAvailable
-                        ? 'Tilt ${motion.tiltDegrees.toStringAsFixed(1)}°'
-                        : 'Motion sensor unavailable',
-                    color: motion.sensorAvailable && motion.levelEnough
-                        ? const Color(0xFF16855B)
-                        : const Color(0xFFE5A21A),
-                  ),
-                  _GlassPill(
-                    icon: Icons.photo_camera_rounded,
-                    text: '$count / $_targetFrames',
-                    color: Colors.white,
-                  ),
-                ],
+    double rotation, {
+    bool expanded = false,
+  }) {
+    final session = _session;
+    final preview = Stack(
+      fit: StackFit.expand,
+      children: [
+        ColoredBox(color: Colors.black, child: CameraPreview(camera)),
+        HorizonOverlay(
+          tiltDegrees: motion.tiltDegrees,
+          horizonDegrees: motion.horizonDegrees,
+          active: _capturing,
+        ),
+        Positioned(
+          top: 14,
+          left: 14,
+          right: 14,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              _GlassPill(
+                icon: motion.levelEnough
+                    ? Icons.check_circle_rounded
+                    : Icons.warning_amber_rounded,
+                text: motion.sensorAvailable
+                    ? 'Tilt ${motion.tiltDegrees.toStringAsFixed(1)}°'
+                    : 'Motion sensor unavailable',
+                color: motion.sensorAvailable && motion.levelEnough
+                    ? const Color(0xFF16855B)
+                    : const Color(0xFFE5A21A),
               ),
-            ),
-            Positioned(
-              bottom: 16,
-              left: 16,
-              right: 16,
-              child: _GlassPill(
-                icon: Icons.rotate_right_rounded,
-                text:
-                    '${rotation.toStringAsFixed(0)}° · next near ${nextTarget.toStringAsFixed(0)}° · ${motion.levelEnough ? 'level' : 're-level'}',
+              _GlassPill(
+                icon: Icons.photo_camera_rounded,
+                text: '$count frame${count == 1 ? '' : 's'}',
                 color: Colors.white,
               ),
-            ),
-          ],
+            ],
+          ),
         ),
-      ),
+        Positioned(
+          bottom: 16,
+          left: 16,
+          right: 16,
+          child: _GlassPill(
+            icon: session?.turnLikelyComplete == true
+                ? Icons.check_circle_rounded
+                : Icons.rotate_right_rounded,
+            text: session == null
+                ? 'Ready to start'
+                : '${rotation.toStringAsFixed(0)}° · ${session.turnLikelyComplete ? 'starting direction detected' : 'keep rotating'}',
+            color: Colors.white,
+          ),
+        ),
+      ],
+    );
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: expanded
+          ? preview
+          : AspectRatio(aspectRatio: 0.75, child: preview),
     );
   }
 
-  Widget _buildFrameStrip(CaptureSession? session) {
+  Widget _buildFrameStrip(CaptureSession? session, {bool compact = false}) {
     final frames = session?.frames ?? const <CaptureFrame>[];
+    if (compact) {
+      return SizedBox(
+        height: 48,
+        child: frames.isEmpty
+            ? const Align(
+                alignment: Alignment.centerLeft,
+                child: Text('No frames yet — capture the starting view.'),
+              )
+            : ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: frames.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 6),
+                itemBuilder: (context, index) => ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: Image.file(
+                    File(frames[index].path),
+                    width: 58,
+                    height: 46,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => const ColoredBox(
+                      color: Color(0xFFE7EBF2),
+                      child: SizedBox(width: 58, height: 46),
+                    ),
+                  ),
+                ),
+              ),
+      );
+    }
     return Card(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(14, 13, 14, 13),
@@ -496,6 +611,40 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     );
   }
 
+  Widget _buildCompactQualityLine(
+    CaptureSession? session,
+    MotionSnapshot motion,
+  ) {
+    if (session == null) return const SizedBox.shrink();
+    final complete = session.turnLikelyComplete;
+    return Row(
+      children: [
+        Icon(
+          complete ? Icons.check_circle_rounded : Icons.info_outline_rounded,
+          size: 16,
+          color: complete ? const Color(0xFF16855B) : const Color(0xFFAD7413),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            motion.sensorAvailable
+                ? '${session.frames.length} frames · ${session.rotationDegrees.toStringAsFixed(0)}° · ${complete ? 'starting direction found' : 'keep rotating'}'
+                : '${session.frames.length} frames · keep rotating until the view overlaps the first',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: complete
+                  ? const Color(0xFF146A4A)
+                  : const Color(0xFF805713),
+              fontWeight: FontWeight.w600,
+              fontSize: 12,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildQualityCard(CaptureSession session, MotionSnapshot motion) {
     final safe =
         motion.sensorAvailable &&
@@ -536,31 +685,12 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const Text(
-          'Capture plan',
+          'Adaptive capture',
           style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16),
         ),
         const SizedBox(height: 8),
-        SegmentedButton<int>(
-          segments: const [
-            ButtonSegment(
-              value: 6,
-              label: Text('6 frames'),
-              icon: Icon(Icons.looks_6_rounded),
-            ),
-            ButtonSegment(
-              value: 12,
-              label: Text('12 frames'),
-              icon: Icon(Icons.looks_one_rounded),
-            ),
-            ButtonSegment(
-              value: 18,
-              label: Text('18 frames'),
-              icon: Icon(Icons.grid_3x3_rounded),
-            ),
-          ],
-          selected: {_targetFrames},
-          onSelectionChanged: (selection) =>
-              setState(() => _targetFrames = selection.first),
+        const Text(
+          'Capture as many overlapping views as you need. The guide watches your rotation and detects when you return to the starting direction.',
         ),
         const SizedBox(height: 14),
         FilledButton.icon(
@@ -577,25 +707,19 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     MotionSnapshot motion,
     int frameCount,
   ) {
-    final step = 360 / _targetFrames;
-    final nextTarget = (frameCount * step).clamp(0, 360);
-    final tolerance = (step * 0.35).clamp(6, 14);
-    final guideReady =
-        !motion.sensorAvailable ||
-        (motion.levelEnough &&
-            motion.rotationDegrees >= nextTarget - tolerance);
-    final needsWrapFrame = frameCount >= _targetFrames && !readyToFinish;
-    final canAddFrame = frameCount < _targetFrames || needsWrapFrame;
+    final session = _session;
+    final canAddFrame = session?.canAddFrame ?? false;
+    final captureLabel = !canAddFrame
+        ? 'Frame limit reached — finish now'
+        : !motion.levelEnough
+        ? 'Capture with tilt warning'
+        : 'Capture overlapping view';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         FilledButton.icon(
           onPressed:
-              _capturing &&
-                  !_processing &&
-                  !_isTakingPhoto &&
-                  guideReady &&
-                  canAddFrame
+              _capturing && !_processing && !_isTakingPhoto && canAddFrame
               ? _captureFrame
               : null,
           icon: _isTakingPhoto
@@ -604,19 +728,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
               : const Icon(Icons.camera_rounded),
-          label: Text(
-            _isTakingPhoto
-                ? 'Saving frame…'
-                : !motion.levelEnough
-                ? 'Level phone to capture'
-                : !guideReady
-                ? 'Rotate toward ${nextTarget.toStringAsFixed(0)}°'
-                : needsWrapFrame
-                ? 'Capture closing overlap'
-                : canAddFrame
-                ? 'Capture next frame'
-                : 'Capture plan complete',
-          ),
+          label: Text(_isTakingPhoto ? 'Saving frame…' : captureLabel),
         ),
         const SizedBox(height: 10),
         Row(
@@ -625,13 +737,24 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
               child: OutlinedButton.icon(
                 onPressed: _processing ? null : _resetSession,
                 icon: const Icon(Icons.restart_alt_rounded),
-                label: const Text('Restart'),
+                label: const Text('Reset'),
               ),
             ),
             const SizedBox(width: 10),
             Expanded(
               child: OutlinedButton.icon(
-                onPressed: readyToFinish && !_processing
+                onPressed: _processing || _isTakingPhoto || frameCount == 0
+                    ? null
+                    : _removeLastFrame,
+                icon: const Icon(Icons.undo_rounded),
+                label: const Text('Undo'),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed:
+                    session != null && session.canAttemptStitch && !_processing
                     ? _finishSession
                     : null,
                 icon: _processing
@@ -640,7 +763,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : const Icon(Icons.auto_awesome_rounded),
-                label: Text(_processing ? 'Aligning…' : 'Finish & stitch'),
+                label: Text(_processing ? 'Wait' : 'Finish'),
               ),
             ),
           ],
@@ -672,11 +795,11 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
             ),
             SizedBox(height: 12),
             Text(
-              'Stand in one place and rotate around the lens. Keep the blue horizon line level, overlap each previous view by about one third, and avoid moving people or nearby objects.',
+              'Stand in one place and rotate around the lens. Keep the blue horizon line level, overlap each previous view by about one third, and avoid moving people or nearby objects. Capture extra views whenever a step feels wrong.',
             ),
             SizedBox(height: 8),
             Text(
-              'The motion guide reduces vertical drift; OpenCV still verifies visual overlap before it creates the final image.',
+              'The motion guide detects when you return toward the starting direction but does not block small human errors. Undo a bad frame, or let native recovery try excluding one disconnected view.',
             ),
           ],
         ),
