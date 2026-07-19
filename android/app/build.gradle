@@ -28,6 +28,9 @@ android {
         release {
             signingConfig signingConfigs.debug
             minifyEnabled false
+            // Keep resource shrinking disabled unless code shrinking is enabled.
+            // AGP rejects the otherwise implicit combination during configuration.
+            shrinkResources false
         }
     }
 }
