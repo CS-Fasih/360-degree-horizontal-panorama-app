@@ -19,4 +19,7 @@ jobs:
       - run: dart format --output=none --set-exit-if-changed lib test
       - run: flutter analyze
       - run: flutter test
-      - run: flutter build apk --debug
+      # Build the phone target used for release validation. The x86_64 emulator
+      # ABI adds a second large OpenCV native compilation but is not required
+      # for camera capture on physical Android devices.
+      - run: flutter build apk --debug --target-platform android-arm64
